@@ -115,3 +115,5 @@ jobs:
             echo ""
             docker buildx imagetools inspect "${{ env.IMAGE }}:${{ inputs.tag }}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+# Publishes to ghcr.io/crosstalk-solutions/nomad-sysbench (public package).
