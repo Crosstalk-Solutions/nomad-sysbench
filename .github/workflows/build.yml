@@ -1,0 +1,117 @@
+name: Build and publish
+
+# Multi-arch sysbench image for the Project NOMAD System Benchmark.
+#
+# Built on native runners per architecture, then assembled into one manifest
+# list. The client pins the LIST digest, which resolves per-arch automatically —
+# so amd64 and arm64 hosts run the same instrument and report the same digest.
+#
+# NOTE: `docker manifest create` does NOT work here. docker/build-push-action
+# attaches provenance attestations by default, so each per-arch tag is pushed as
+# an OCI image *index*, and `docker manifest create` refuses to nest an index
+# inside an index ("... is a manifest list"). `docker buildx imagetools create`
+# handles it natively.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Image tag to publish'
+        type: string
+        default: 'v1.0.20'
+      tag_latest:
+        description: 'Also tag as latest'
+        type: boolean
+        default: true
+
+env:
+  IMAGE: ghcr.io/crosstalk-solutions/nomad-sysbench
+
+jobs:
+  build:
+    name: build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            suffix: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            suffix: arm64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: ${{ matrix.platform }}
+          tags: ${{ env.IMAGE }}:${{ inputs.tag }}-${{ matrix.suffix }}
+
+      - name: Verify sysbench version
+        run: |
+          docker run --rm "${{ env.IMAGE }}:${{ inputs.tag }}-${{ matrix.suffix }}" sysbench --version
+
+  manifest:
+    name: Assemble manifest list
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push manifest list
+        run: |
+          TAGS="--tag ${{ env.IMAGE }}:${{ inputs.tag }}"
+          if [ "${{ inputs.tag_latest }}" = "true" ]; then
+            TAGS="$TAGS --tag ${{ env.IMAGE }}:latest"
+          fi
+          docker buildx imagetools create $TAGS \
+            "${{ env.IMAGE }}:${{ inputs.tag }}-amd64" \
+            "${{ env.IMAGE }}:${{ inputs.tag }}-arm64"
+
+      - name: Resolve manifest-list digest
+        id: digest
+        run: |
+          DIGEST=$(docker buildx imagetools inspect "${{ env.IMAGE }}:${{ inputs.tag }}" \
+            --format '{{println .Manifest.Digest}}' | head -1)
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Summary
+        run: |
+          {
+            echo "## nomad-sysbench \`${{ inputs.tag }}\`"
+            echo ""
+            echo "**Pin this digest in the client and allowlist it on the leaderboard:**"
+            echo ""
+            echo '```'
+            echo "${{ env.IMAGE }}@${{ steps.digest.outputs.digest }}"
+            echo '```'
+            echo ""
+            echo "One digest covers both architectures — a manifest list resolves per-arch on pull."
+            echo ""
+            docker buildx imagetools inspect "${{ env.IMAGE }}:${{ inputs.tag }}"
+          } >> "$GITHUB_STEP_SUMMARY"
